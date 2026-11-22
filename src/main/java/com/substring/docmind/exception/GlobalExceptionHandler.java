@@ -98,8 +98,11 @@ public class GlobalExceptionHandler {
         if (className.contains("AsyncRequestNotUsableException")
                 || className.contains("ClientAbortException")
                 || className.contains("AsyncRequestTimeoutException")
-                || (ex.getMessage() != null && (ex.getMessage().contains("Broken pipe") || ex.getMessage().contains("connection was aborted")))) {
-            logger.debug("Client disconnected from streaming connection: {}", ex.getMessage());
+                || className.contains("AuthorizationDeniedException")
+                || (ex.getMessage() != null && (ex.getMessage().contains("Broken pipe") 
+                || ex.getMessage().contains("connection was aborted")
+                || ex.getMessage().contains("already committed")))) {
+            logger.debug("Suppressed async/streaming connection exception: {}", ex.getMessage());
             return null;
         }
 

@@ -2,6 +2,7 @@ package com.substring.docmind.config;
 
 import com.substring.docmind.entity.Role;
 import lombok.RequiredArgsConstructor;
+import jakarta.servlet.DispatcherType;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpStatus;
@@ -40,11 +41,13 @@ public class SecurityConfig {
                 .authorizeHttpRequests(
                         auth ->
                                 auth
+                                        .dispatcherTypeMatchers(DispatcherType.ASYNC, DispatcherType.ERROR).permitAll()
                                         .requestMatchers(
                                                 "/api/v1/auth/**",
                                                 "/v3/api-docs/**",
                                                 "/swagger-ui/**",
-                                                "/swagger-ui.html").permitAll()
+                                                "/swagger-ui.html",
+                                                "/error").permitAll()
                                         .requestMatchers("/api/v1/admin/**").hasRole(Role.ADMIN.name())
                                         .requestMatchers("/api/v1/**").hasAnyRole(Role.USER.name(), Role.ADMIN.name())
                                         .anyRequest().authenticated()
