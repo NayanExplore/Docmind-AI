@@ -30,7 +30,7 @@ public class DocumentIngestionService {
     private final AppProperties appProperties;
 
     public int ingest(DocumentMetadata metadata, List<Document> parsedDocs) {
-        log.info("Ingesting document [id={}, name={}, pages={}]", metadata.getId(),metadata.getFilename(), metadata.getFileSize());
+        log.info("Ingesting document [id={}, name={}, pages={}, size={} bytes]", metadata.getId(), metadata.getFilename(), parsedDocs.size(), metadata.getFileSize());
 
         try{
 

@@ -98,7 +98,9 @@ const UploadDialog: React.FC<UploadDialogProps> = ({ isOpen, onClose }) => {
           );
           batchSuccessCount++;
         } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : 'Upload failed';
+          const msg =
+            (err as { response?: { data?: { message?: string } } })?.response?.data?.message ||
+            (err instanceof Error ? err.message : 'Upload failed');
           setFiles((prev) => prev.map((f) => (f.id === uf.id ? { ...f, status: 'error', error: msg } : f)));
         }
       })
