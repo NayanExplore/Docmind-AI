@@ -10,6 +10,10 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.rendering.ImageType;
+import org.apache.pdfbox.rendering.PDFRenderer;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -23,6 +27,9 @@ import org.springframework.core.io.Resource;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -39,6 +46,7 @@ public class DocumentParserService {
     private static final Logger log = LoggerFactory.getLogger(DocumentParserService.class);
     private static final int MIN_TEXT_THRESHOLD = 20;
     private static final long MAX_OCR_PDF_BYTES = 19L * 1024 * 1024;
+    private static final int MAX_RENDERED_OCR_PAGES = 15;
     private static final Pattern PAGE_MARKER_PATTERN = Pattern.compile("---\\s*PAGE\\s+(\\d+)\\s*---", Pattern.CASE_INSENSITIVE);
     private static final MediaType JSON_MEDIA_TYPE = MediaType.get("application/json; charset=utf-8");
 
@@ -138,7 +146,8 @@ public class DocumentParserService {
     }
 
     /**
-     * Extracts text from scanned/image-only PDFs using Gemini's native multimodal PDF support.
+     * Extracts text from scanned or vector-outlined PDFs using Gemini Vision OCR,
+     * falling back to PDFBox page-image rendering if direct PDF extraction yields empty output.
      */
     private List<Document> extractPdfTextWithGemini(byte[] pdfBytes, String fileName) {
         if (pdfBytes.length > MAX_OCR_PDF_BYTES) {
@@ -149,56 +158,111 @@ public class DocumentParserService {
         }
 
         try {
-            ObjectNode root = objectMapper.createObjectNode();
-            ArrayNode contents = root.putArray("contents");
-            ObjectNode content = contents.addObject();
-            ArrayNode parts = content.putArray("parts");
+            String directPrompt =
+                    "Convert all content visible in this PDF document into clean, well-structured Markdown notes for search indexing. " +
+                    "Capture every heading, course code, marking scheme, table, unit, topic, textbook, and reference shown. " +
+                    "Separate pages with a line formatted as '--- PAGE X ---' (starting with '--- PAGE 1 ---'). " +
+                    "Output only the structured Markdown content.";
 
-            ObjectNode inlineDataPart = parts.addObject();
-            ObjectNode inlineData = inlineDataPart.putObject("inline_data");
-            inlineData.put("mime_type", "application/pdf");
-            inlineData.put("data", Base64.getEncoder().encodeToString(pdfBytes));
+            String extractedText = callGeminiWithInlineData(
+                    "application/pdf",
+                    pdfBytes,
+                    directPrompt,
+                    fileName
+            );
 
-            ObjectNode textPart = parts.addObject();
-            textPart.put("text",
-                    "Extract and transcribe ALL text from this PDF document verbatim and accurately. " +
-                    "Preserve headings, tables, bullet points, and layout in clean Markdown. " +
-                    "Prefix each page with a marker on its own line in the format '--- PAGE X ---' (starting with '--- PAGE 1 ---'). " +
-                    "Do not add extra commentary; output only the extracted document content.");
-
-            ObjectNode generationConfig = root.putObject("generationConfig");
-            generationConfig.put("temperature", 0.1);
-
-            String requestJson = objectMapper.writeValueAsString(root);
-            Response response = callGeminiGenerateContent(geminiChatModel, requestJson);
-            if (response.code() == 404 && !"gemini-2.5-flash".equals(geminiChatModel)) {
-                log.warn("Gemini model '{}' returned 404 for OCR, retrying with gemini-2.5-flash", geminiChatModel);
-                response.close();
-                response = callGeminiGenerateContent("gemini-2.5-flash", requestJson);
-            }
-
-            try (Response finalResponse = response) {
-                String responseBody = finalResponse.body() != null ? finalResponse.body().string() : "";
-                if (!finalResponse.isSuccessful()) {
-                    log.error("Gemini OCR request failed with status {}: {}", finalResponse.code(), responseBody);
-                    throw new DocumentProcessingException("OCR extraction failed for scanned PDF '" + fileName + "' (HTTP " + finalResponse.code() + ").");
-                }
-
-                String extractedText = parseGeminiResponseText(responseBody);
-                if (extractedText.isBlank()) {
-                    throw new DocumentProcessingException("Document appears to be empty or unscannable even after OCR: " + fileName);
-                }
-
+            if (!extractedText.isBlank()) {
                 List<Document> ocrDocs = splitOcrPages(extractedText, fileName);
-                log.info("Gemini Vision OCR extracted {} page(s) ({} chars) from scanned PDF '{}'",
+                log.info("Gemini direct PDF OCR extracted {} page(s) ({} chars) from '{}'",
                         ocrDocs.size(), extractedText.length(), fileName);
                 return ocrDocs;
             }
+
+            log.warn("Direct Gemini PDF OCR returned blank text for '{}'. Falling back to PDFBox PNG page rendering...", fileName);
+            List<Document> renderedDocs = extractPdfViaRenderedImages(pdfBytes, fileName);
+            if (!renderedDocs.isEmpty()) {
+                return renderedDocs;
+            }
+
+            throw new DocumentProcessingException("Document appears to be empty or unscannable even after OCR: " + fileName);
         } catch (DocumentProcessingException e) {
             throw e;
         } catch (Exception e) {
             log.error("Gemini OCR failed for {}: {}", fileName, e.getMessage(), e);
             throw new DocumentProcessingException("Failed to extract text from scanned PDF '" + fileName + "': " + e.getMessage(), e);
+        }
+    }
+
+    private List<Document> extractPdfViaRenderedImages(byte[] pdfBytes, String fileName) throws IOException {
+        System.setProperty("java.awt.headless", "true");
+        List<Document> docs = new ArrayList<>();
+        try (PDDocument pdDocument = Loader.loadPDF(pdfBytes)) {
+            int totalPages = pdDocument.getNumberOfPages();
+            int pagesToProcess = Math.min(totalPages, MAX_RENDERED_OCR_PAGES);
+            if (totalPages > MAX_RENDERED_OCR_PAGES) {
+                log.warn("PDF '{}' has {} pages; rendering first {} pages for image OCR.", fileName, totalPages, pagesToProcess);
+            }
+
+            PDFRenderer renderer = new PDFRenderer(pdDocument);
+            String pagePrompt =
+                    "Read this document page image carefully and convert all visible text, headings, tables, " +
+                    "bullet points, and details into clean Markdown for search indexing. Output only the extracted content.";
+
+            for (int i = 0; i < pagesToProcess; i++) {
+                BufferedImage pageImage = renderer.renderImageWithDPI(i, 150, ImageType.RGB);
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                ImageIO.write(pageImage, "png", baos);
+                byte[] pngBytes = baos.toByteArray();
+
+                String pageText = callGeminiWithInlineData("image/png", pngBytes, pagePrompt, fileName + " [page " + (i + 1) + "]");
+                if (!pageText.isBlank()) {
+                    docs.add(buildOcrDocument(pageText, i + 1, fileName));
+                }
+            }
+        }
+        log.info("PDFBox PNG + Gemini Vision OCR extracted {} non-empty page(s) from '{}'", docs.size(), fileName);
+        return docs;
+    }
+
+    private String callGeminiWithInlineData(String mimeType, byte[] dataBytes, String promptText, String contextLabel) throws IOException {
+        ObjectNode root = objectMapper.createObjectNode();
+        ArrayNode contents = root.putArray("contents");
+        ObjectNode content = contents.addObject();
+        ArrayNode parts = content.putArray("parts");
+
+        ObjectNode inlineDataPart = parts.addObject();
+        ObjectNode inlineData = inlineDataPart.putObject("inline_data");
+        inlineData.put("mime_type", mimeType);
+        inlineData.put("data", Base64.getEncoder().encodeToString(dataBytes));
+
+        ObjectNode textPart = parts.addObject();
+        textPart.put("text", promptText);
+
+        ObjectNode generationConfig = root.putObject("generationConfig");
+        generationConfig.put("temperature", 0.1);
+        generationConfig.put("maxOutputTokens", 8192);
+
+        String requestJson = objectMapper.writeValueAsString(root);
+        Response response = callGeminiGenerateContent(geminiChatModel, requestJson);
+        if (response.code() == 404 && !"gemini-2.5-flash".equals(geminiChatModel)) {
+            log.warn("Gemini model '{}' returned 404 for OCR, retrying with gemini-2.5-flash", geminiChatModel);
+            response.close();
+            response = callGeminiGenerateContent("gemini-2.5-flash", requestJson);
+        }
+
+        try (Response finalResponse = response) {
+            String responseBody = finalResponse.body() != null ? finalResponse.body().string() : "";
+            if (!finalResponse.isSuccessful()) {
+                log.error("Gemini OCR request failed for '{}' with status {}: {}", contextLabel, finalResponse.code(), responseBody);
+                throw new DocumentProcessingException("OCR extraction failed for '" + contextLabel + "' (HTTP " + finalResponse.code() + ").");
+            }
+
+            String extractedText = parseGeminiResponseText(responseBody);
+            if (extractedText.isBlank()) {
+                String snippet = responseBody.length() > 800 ? responseBody.substring(0, 800) + "..." : responseBody;
+                log.warn("Gemini returned empty text for '{}'. Raw response: {}", contextLabel, snippet);
+            }
+            return extractedText;
         }
     }
 
@@ -225,7 +289,7 @@ public class DocumentParserService {
         }
         StringBuilder sb = new StringBuilder();
         for (JsonNode part : parts) {
-            if (part.hasNonNull("text")) {
+            if (!part.path("thought").asBoolean(false) && part.hasNonNull("text")) {
                 sb.append(part.get("text").asText());
             }
         }
